@@ -9,6 +9,9 @@ final class SyncController: ObservableObject {
     static let offsetRange = -50 ... 50
 
     private static let slowPoll: TimeInterval = 1.0
+    /// Poll interval once brightness has been steady for `idleAfter`; a notification ends it early.
+    private static let idlePoll: TimeInterval = 5.0
+    private static let idleAfter: TimeInterval = 30
     private static let fastPoll: TimeInterval = 0.1
     private static let fastPollDuration: TimeInterval = 3
     /// How far back to look for a trustworthy brightness when the lid closes, to skip the
@@ -27,7 +30,8 @@ final class SyncController: ObservableObject {
     @Published var enabled: Bool {
         didSet {
             UserDefaults.standard.set(enabled, forKey: Keys.enabled)
-            lastMac = nil // re-apply on the next poll
+            lastMac = nil // re-apply right away
+            pollNow()
         }
     }
 
@@ -90,20 +94,34 @@ final class SyncController: ObservableObject {
         scheduleNextTick()
     }
 
+    /// Runs the next poll immediately instead of waiting for the timer.
+    private func pollNow() {
+        pollTimer?.invalidate()
+        tick()
+    }
+
     private func subscribe() {
         BuiltinDisplay.observeChanges { [weak self] _ in
             guard let self else { return }
             notificationsArrived = true
-            if !lidClosed { readBuiltin() }
+            pollNow()
         }
     }
 
     private func scheduleNextTick() {
         // Once notifications are proven to arrive, they replace fast polling; the slow poll
         // remains as a fallback and for lid detection.
-        let changing = Date().timeIntervalSince(lastChange) < Self.fastPollDuration && !notificationsArrived
-        let fast = changing || pendingDrop != nil
-        let timer = Timer(timeInterval: fast ? Self.fastPoll : Self.slowPoll, repeats: false) { [weak self] _ in self?.tick() }
+        let steadyFor = Date().timeIntervalSince(lastChange)
+        let interval: TimeInterval
+        if pendingDrop != nil || (steadyFor < Self.fastPollDuration && !notificationsArrived) {
+            interval = Self.fastPoll
+        } else if steadyFor > Self.idleAfter, notificationsArrived, !lidClosed {
+            interval = Self.idlePoll
+        } else {
+            interval = Self.slowPoll
+        }
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in self?.tick() }
+        timer.tolerance = interval * 0.1
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
@@ -111,7 +129,9 @@ final class SyncController: ObservableObject {
     private func readBuiltin() {
         guard let mac = BuiltinDisplay.brightness() else { return }
         let now = Date()
-        macBrightness = Int((mac * 100).rounded())
+        // Publishing redraws the menu even while it's closed, so only publish real changes.
+        let percent = Int((mac * 100).rounded())
+        if macBrightness != percent { macBrightness = percent }
         history.append((now, mac))
         history.removeAll { now.timeIntervalSince($0.time) > 10 }
         guard enabled else { return }
@@ -152,6 +172,7 @@ final class SyncController: ObservableObject {
         lastMac = nil
         lastChange = Date()
         // The built-in display was offline, so its old subscription may be dead.
+        notificationsArrived = false
         BuiltinDisplay.stopObserving()
         subscribe()
     }
@@ -221,6 +242,7 @@ final class SyncController: ObservableObject {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            self?.pollNow() // the lid may have just opened or closed
             self?.rediscoverSoon()
         })
     }
